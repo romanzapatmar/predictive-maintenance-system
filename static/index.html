@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Predictive Maintenance System</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--text:#1c2430;--mut:#6b7686;--line:#e3e7ee;--acc:#2563eb;--red:#dc2626;--grn:#16a34a;--amb:#d97706}
+  @media (prefers-color-scheme:dark){:root{--bg:#0f141b;--card:#171e28;--text:#e6ebf2;--mut:#93a0b3;--line:#273140;--acc:#60a5fa;--red:#f87171;--grn:#4ade80;--amb:#fbbf24}}
+  *{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--text)}
+  header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
+  h1{margin:0;font-size:18px}header p{margin:4px 0 0;color:var(--mut)}
+  main{max-width:1150px;margin:0 auto;padding:20px;display:grid;gap:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px}
+  .kpi{padding:12px}.kpi b{display:block;font-size:20px;margin-top:4px}.kpi span{color:var(--mut);font-size:12px}
+  .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:760px}
+  th,td{padding:8px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+  th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:last-child,td:last-child{text-align:left}th{color:var(--mut);font-weight:600;font-size:12px}
+  tbody tr{cursor:pointer}tbody tr:hover,tbody tr.sel{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+  .tag{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}
+  .CRITICAL,.FAILED{background:color-mix(in srgb,var(--red) 18%,transparent);color:var(--red)}
+  .HEALTHY{background:color-mix(in srgb,var(--grn) 18%,transparent);color:var(--grn)}
+  .WARNING{background:color-mix(in srgb,var(--amb) 18%,transparent);color:var(--amb)}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  button,select{padding:7px 14px;border:0;border-radius:6px;font-weight:600;cursor:pointer;font-size:13px}
+  button{background:var(--acc);color:#fff}button.sec{background:var(--line);color:var(--text)}button.warn{background:var(--amb);color:#fff}
+  select{background:var(--bg);color:var(--text);border:1px solid var(--line)}
+  .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}
+  .chartbox{position:relative;height:280px}h2{margin:0 0 10px;font-size:15px}.note{color:var(--mut);font-size:12px;margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Predictive Maintenance System</h1>
+  <p>Sensor data &rarr; Remaining Useful Life + failure risk &rarr; maintenance alerts (live fleet simulation)</p></div>
+  <div class="row">
+    <button id="tick">+10 cycles</button>
+    <button id="play" class="sec">&#9654; Auto-play</button>
+    <button id="reset" class="sec">Reset</button>
+  </div>
+</header>
+<main>
+  <section class="kpis" id="summary"></section>
+  <section class="card"><h2>Fleet status</h2>
+    <div class="scroll"><table><thead><tr>
+      <th>Machine</th><th>Status</th><th>Cycle</th><th>Pred. RUL</th><th>Failure risk</th><th>Health</th><th>Temp</th><th>Vibration</th><th>Recommendation</th>
+    </tr></thead><tbody id="rows"></tbody></table></div></section>
+  <section class="card"><div class="row" style="justify-content:space-between"><h2 id="mtitle">Machine</h2>
+    <div class="row"><select id="sensor"></select><button id="maint" class="warn">Perform maintenance</button></div></div>
+    <div id="mmeta" class="note"></div>
+    <div class="charts">
+      <div><div class="chartbox"><canvas id="c1"></canvas></div></div>
+      <div><div class="chartbox"><canvas id="c2"></canvas></div></div>
+    </div>
+    <div class="note">Actual RUL is only known because this is a simulation; in production only the predicted line exists. RUL is capped at 125 ("125+" = healthy).</div>
+  </section>
+  <section class="kpis" id="metrics"></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const SENSORS = ['vibration','temperature','current','pressure','rpm','load'];
+let current = null, c1 = null, c2 = null, timer = null, detail = null;
+async function api(url, opt){ const r = await fetch(url, opt); if(!r.ok) throw new Error(await r.text()); return r.json(); }
+const kpi = (k,v,cls='') => `<div class="card kpi"><span>${k}</span><b class="${cls}" style="${cls?'':''}">${v}</b></div>`;
+
+$('sensor').innerHTML = SENSORS.map(s => `<option>${s}</option>`).join('');
+$('sensor').onchange = () => detail && drawSensor();
+
+function renderFleet(f){
+  const s = f.summary;
+  $('summary').innerHTML = [['Healthy',s.HEALTHY],['Warning',s.WARNING],['Critical',s.CRITICAL],['Failed',s.FAILED]]
+    .map(([k,v]) => kpi(k,v)).join('');
+  $('rows').innerHTML = f.machines.map(r => `<tr data-id="${r.machine_id}" class="${r.machine_id===current?'sel':''}">
+    <td>${r.machine_id}</td><td><span class="tag ${r.status}">${r.status}</span></td><td>${r.cycle}</td>
+    <td>${r.rul_pred>=124?'125+':r.rul_pred}</td><td>${(r.fail_prob*100).toFixed(0)}%</td><td>${r.health}</td>
+    <td>${r.temperature}</td><td>${r.vibration}</td><td>${r.recommendation}</td></tr>`).join('');
+  document.querySelectorAll('#rows tr').forEach(tr => tr.onclick = () => select(tr.dataset.id));
+  if(!current || !f.machines.some(m => m.machine_id===current)) select(f.machines[0].machine_id);
+}
+
+async function select(id){
+  current = id;
+  document.querySelectorAll('#rows tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.id===id));
+  detail = await api(`/api/machines/${id}?points=150`);
+  const st = detail.status;
+  $('mtitle').textContent = `${id} - ${st.status}`;
+  $('mmeta').textContent = `Cycle ${st.cycle} | first warning: ${detail.first_warning_cycle ?? '-'} | first critical alert: ${detail.first_critical_cycle ?? '-'} | ${st.recommendation}`;
+  drawRul(); drawSensor();
+}
+
+function css(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+function mk(canvas, old, cfg){ old && old.destroy(); return new Chart($(canvas), cfg); }
+const opts = (ytitle) => ({responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:'index',intersect:false},
+  plugins:{legend:{labels:{color:css('--mut')}}},
+  scales:{x:{ticks:{color:css('--mut'),maxTicksLimit:8},title:{display:true,text:'cycle',color:css('--mut')}},
+          y:{ticks:{color:css('--mut')},title:{display:true,text:ytitle,color:css('--mut')}}}});
+
+function drawRul(){
+  c1 = mk('c1', c1, {type:'line', data:{labels:detail.cycles, datasets:[
+    {label:'Predicted RUL', data:detail.rul_pred, borderColor:css('--acc'), pointRadius:0, borderWidth:2},
+    {label:'Actual RUL (simulation)', data:detail.rul_actual, borderColor:css('--mut'), borderDash:[5,4], pointRadius:0, borderWidth:1.5}
+  ]}, options:opts('cycles left')});
+}
+function drawSensor(){
+  const s = $('sensor').value;
+  c2 = mk('c2', c2, {type:'line', data:{labels:detail.cycles, datasets:[
+    {label:s, data:detail.sensors[s], borderColor:css('--amb'), pointRadius:0, borderWidth:1.5}]}, options:opts(s)});
+}
+
+async function refresh(f){ f = f || await api('/api/fleet'); renderFleet(f); if(current) await select(current); }
+$('tick').onclick = async () => refresh(await api('/api/simulate/tick?steps=10',{method:'POST'}));
+$('reset').onclick = async () => refresh(await api('/api/simulate/reset',{method:'POST'}));
+$('maint').onclick = async () => { if(!current) return; await api(`/api/machines/${current}/maintenance`,{method:'POST'}); await refresh(); };
+$('play').onclick = () => {
+  if(timer){ clearInterval(timer); timer = null; $('play').innerHTML = '&#9654; Auto-play'; return; }
+  $('play').innerHTML = '&#10074;&#10074; Pause';
+  timer = setInterval(async () => refresh(await api('/api/simulate/tick?steps=5',{method:'POST'})), 1200);
+};
+
+(async () => {
+  try{
+    const m = await api('/api/model/metrics');
+    $('metrics').innerHTML = [
+      ['RUL RMSE', m.rul_rmse], ['RMSE (last 50 cycles)', m.rul_rmse_last50], ['Age-only baseline RMSE', m.baseline_age_only_rmse],
+      ['Failure F1 (30 cycles)', m.clf_f1], ['Recall', m.clf_recall], ['Avg warning lead', m.avg_warning_lead_cycles+' cycles'],
+      ['False alarm rate', (m.false_alarm_rate*100).toFixed(0)+'%'], ['Machines missed', m.machines_missed+'/'+m.eval_machines]
+    ].map(([k,v]) => kpi(k,v)).join('');
+    await refresh();
+  }catch(e){ document.body.insertAdjacentHTML('beforeend', `<pre style="padding:20px">${e}</pre>`); }
+})();
+</script>
+</body>
+</html>
